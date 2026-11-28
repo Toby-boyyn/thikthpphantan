@@ -1,4 +1,5 @@
 using Auction.Api.Hubs;
+using Auction.Api.Middleware;
 using Auction.Api.Models;
 using Auction.Api.Services;
 using Microsoft.AspNetCore.SignalR;
@@ -10,6 +11,7 @@ builder.Services.AddSingleton<IBidValidator, LocalBidValidator>();
 builder.Services.AddSignalR();
 
 var app = builder.Build();
+app.UseMiddleware<CorrelationIdMiddleware>();
 
 // Health check & status (Bài 2 & HUONG-DAN-CHUNG)
 app.MapGet("/", () => Results.Ok(new
