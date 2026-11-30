@@ -1,0 +1,30 @@
+// Hợp đồng gRPC dùng chung giữa Auction.Api (client) và BidValidation.Service (server) - Bài 5.
+syntax = "proto3";
+
+option csharp_namespace = "BidValidation.Grpc";
+
+package bidvalidation;
+
+service BidValidator {
+  rpc ValidateBid (ValidateBidRequest) returns (ValidateBidReply);
+}
+
+message ValidateBidRequest {
+  int32  auction_id         = 1;
+  string bidder             = 2;
+  int64  amount             = 3;
+  int64  current_price      = 4;
+  int64  min_increment      = 5;
+  string highest_bidder     = 6;
+  bool   has_bids           = 7;
+  int64  start_time_unix_ms = 8;
+  int64  end_time_unix_ms   = 9;
+  bool   is_closed          = 10;
+}
+
+message ValidateBidReply {
+  bool   is_valid       = 1;
+  string error_code     = 2;
+  string message        = 3;
+  int64  min_acceptable = 4;
+}
