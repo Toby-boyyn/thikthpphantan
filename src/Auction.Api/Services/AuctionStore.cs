@@ -1,4 +1,5 @@
 using Auction.Api.Models;
+using BidValidation.Grpc;
 using Microsoft.Data.Sqlite;
 
 namespace Auction.Api.Services;
@@ -247,7 +248,7 @@ public sealed class AuctionStore
     }
 
     public async Task<(bool Found, BidDto? Bid, AuctionDto? Auction, BidAcceptedNotification? Notice, ApiError? Error)>
-        PlaceBidAsync(int auctionId, PlaceBidRequest req, IBidValidator validator, CancellationToken ct)
+        PlaceBidAsync(int auctionId, PlaceBidRequest req, GrpcBidValidator validator, string? correlationId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
@@ -258,13 +259,23 @@ public sealed class AuctionStore
             if (current is null)
                 return (false, null, null, null, new ApiError("AUCTION_NOT_FOUND", $"Khong tim thay phien dau gia #{auctionId}."));
 
-            var check = validator.Validate(
-                req.Bidder, req.Amount, current.CurrentPrice, current.MinIncrement,
-                current.HighestBidder, current.BidCount > 0, current.StartTime, current.EndTime,
-                current.Status == "Ended");
+            var grpcReq = new ValidateBidRequest
+            {
+                AuctionId = current.Id,
+                Bidder = req.Bidder?.Trim() ?? "",
+                Amount = req.Amount,
+                CurrentPrice = current.CurrentPrice,
+                MinIncrement = current.MinIncrement,
+                HighestBidder = current.HighestBidder ?? "",
+                HasBids = current.BidCount > 0,
+                StartTimeUnixMs = current.StartTime.ToUnixTimeMilliseconds(),
+                EndTimeUnixMs = current.EndTime.ToUnixTimeMilliseconds(),
+                IsClosed = current.Status == "Ended"
+            };
 
-            if (!check.IsValid)
-                return (true, null, null, null, new ApiError(check.ErrorCode!, check.Message!, check.MinAcceptable));
+            var reply = await validator.ValidateAsync(grpcReq, correlationId, ct);
+            if (!reply.IsValid)
+                return (true, null, null, null, new ApiError(reply.ErrorCode, reply.Message, reply.MinAcceptable));
 
             using var tx = conn.BeginTransaction();
             var bidder = req.Bidder!.Trim();

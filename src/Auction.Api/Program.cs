@@ -2,12 +2,19 @@ using Auction.Api.Hubs;
 using Auction.Api.Middleware;
 using Auction.Api.Models;
 using Auction.Api.Services;
+using BidValidation.Grpc;
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var grpcAddress = builder.Configuration["Services:BidValidationUrl"] ?? "http://localhost:5201";
+
 builder.Services.AddSingleton<AuctionStore>();
-builder.Services.AddSingleton<IBidValidator, LocalBidValidator>();
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(grpcAddress));
+builder.Services.AddSingleton(sp => new BidValidator.BidValidatorClient(sp.GetRequiredService<GrpcChannel>()));
+builder.Services.AddSingleton<GrpcBidValidator>();
 builder.Services.AddSignalR();
 
 var app = builder.Build();
@@ -17,23 +24,22 @@ app.UseMiddleware<CorrelationIdMiddleware>();
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
-    scope = "Bai 1 - Bai 4 (REST + SignalR + GraphQL + SQLite)",
+    scope = "Bai 1 - Bai 5 (REST + SignalR + GraphQL + SQLite + gRPC)",
     status = "running",
     rest = "/auctions",
     graphql = "/graphql",
     hub = "/hubs/auction",
+    bidValidationGrpc = grpcAddress,
     health = "/health"
 }));
 
 app.MapGet("/health", async (AuctionStore store, CancellationToken ct) =>
 {
     var list = await store.GetAllAsync(null, null, ct);
-    return Results.Ok(new { status = "Healthy", auctions = list.Count, timestamp = DateTimeOffset.UtcNow });
+    return Results.Ok(new { status = "Healthy", auctions = list.Count, bidValidationGrpc = grpcAddress, timestamp = DateTimeOffset.UtcNow });
 });
 
 // === BÀI 2: RESTful API ===
-
-// 1. Tạo phiên đấu giá mới
 app.MapPost("/auctions", async (CreateAuctionRequest req, AuctionStore store, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(req.ProductName))
@@ -49,14 +55,12 @@ app.MapPost("/auctions", async (CreateAuctionRequest req, AuctionStore store, Ca
     return Results.Created($"/auctions/{created.Id}", created);
 });
 
-// 2. Tra cứu danh sách phiên (có lọc query string ?status=&keyword= - Bài 2 mở rộng)
 app.MapGet("/auctions", async (string? status, string? keyword, AuctionStore store, CancellationToken ct) =>
 {
     var list = await store.GetAllAsync(status, keyword, ct);
     return Results.Ok(list);
 });
 
-// 3. Tra cứu chi tiết 1 phiên đấu giá
 app.MapGet("/auctions/{id:int}", async (int id, AuctionStore store, CancellationToken ct) =>
 {
     var auction = await store.GetByIdAsync(id, ct);
@@ -65,33 +69,52 @@ app.MapGet("/auctions/{id:int}", async (int id, AuctionStore store, Cancellation
         : Results.Ok(auction);
 });
 
-// 4. Gửi mức giá mới -> kiểm tra (LocalBidValidator; Bài 5 sẽ tách sang gRPC) -> lưu -> đẩy SignalR
+// === BÀI 5: Gửi giá mới -> gọi gRPC BidValidation.Service -> lưu SQLite -> đẩy SignalR ===
 app.MapPost("/auctions/{id:int}/bids", async (
     int id,
     PlaceBidRequest req,
+    HttpContext httpContext,
     AuctionStore store,
-    IBidValidator validator,
+    GrpcBidValidator validator,
     IHubContext<AuctionHub> hub,
     CancellationToken ct) =>
 {
-    var result = await store.PlaceBidAsync(id, req, validator, ct);
-    if (!result.Found)
-        return Results.NotFound(result.Error);
-    if (result.Error is not null)
-        return Results.BadRequest(result.Error);
-
-    // Bài 3: Phát cập nhật thời gian thực tới các client đang theo dõi nhóm auction-{id}
-    await hub.Clients.Group(AuctionHub.GroupName(id))
-        .SendAsync("BidAccepted", result.Notice!, ct);
-
-    return Results.Created($"/auctions/{id}/bids", new
+    var corrId = httpContext.Items[CorrelationIdMiddleware.HeaderName]?.ToString();
+    try
     {
-        bid = result.Bid,
-        auction = result.Auction
-    });
+        var result = await store.PlaceBidAsync(id, req, validator, corrId, ct);
+        if (!result.Found)
+            return Results.NotFound(result.Error);
+        if (result.Error is not null)
+            return Results.BadRequest(result.Error);
+
+        await hub.Clients.Group(AuctionHub.GroupName(id))
+            .SendAsync("BidAccepted", result.Notice!, ct);
+
+        return Results.Created($"/auctions/{id}/bids", new
+        {
+            bid = result.Bid,
+            auction = result.Auction
+        });
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
+    {
+        return Results.Json(
+            new ApiError("VALIDATION_TIMEOUT", "Dich vu kiem tra gia (gRPC) phan hoi qua han."),
+            statusCode: StatusCodes.Status504GatewayTimeout);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
+    {
+        return Results.Json(
+            new ApiError("VALIDATION_UNAVAILABLE", $"Khong ket noi duoc BidValidation.Service tai {grpcAddress}."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (RpcException ex)
+    {
+        return Results.BadRequest(new ApiError($"GRPC_{ex.StatusCode}", ex.Status.Detail));
+    }
 });
 
-// 5. Tra cứu lịch sử trả giá của một phiên
 app.MapGet("/auctions/{id:int}/bids", async (int id, AuctionStore store, CancellationToken ct) =>
 {
     var bids = await store.GetBidsAsync(id, ct);
@@ -100,7 +123,6 @@ app.MapGet("/auctions/{id:int}/bids", async (int id, AuctionStore store, Cancell
         : Results.Ok(bids);
 });
 
-// 6. Kết thúc phiên đấu giá & xác định người thắng -> đẩy SignalR
 app.MapPost("/auctions/{id:int}/close", async (
     int id,
     AuctionStore store,
@@ -119,7 +141,7 @@ app.MapPost("/auctions/{id:int}/close", async (
     return Results.Ok(new { auction = res.Auction, endedEvent = res.Notice });
 });
 
-// === BÀI 4: GraphQL truy vấn linh hoạt trường dữ liệu ===
+// === BÀI 4: GraphQL ===
 app.MapPost("/graphql", async (GraphqlRequest req, AuctionStore store, CancellationToken ct) =>
 {
     var auctions = await store.GetAllAsync(null, null, ct);
