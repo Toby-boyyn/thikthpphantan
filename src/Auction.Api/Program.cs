@@ -12,10 +12,12 @@ var builder = WebApplication.CreateBuilder(args);
 var grpcAddress = builder.Configuration["Services:BidValidationUrl"] ?? "http://localhost:5201";
 
 builder.Services.AddSingleton<AuctionStore>();
+builder.Services.AddSingleton<RabbitMqPublisher>();
 builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(grpcAddress));
 builder.Services.AddSingleton(sp => new BidValidator.BidValidatorClient(sp.GetRequiredService<GrpcChannel>()));
 builder.Services.AddSingleton<GrpcBidValidator>();
 builder.Services.AddSignalR();
+builder.Services.AddHostedService<AuctionExpirationWorker>();
 
 var app = builder.Build();
 app.UseMiddleware<CorrelationIdMiddleware>();
@@ -24,7 +26,7 @@ app.UseMiddleware<CorrelationIdMiddleware>();
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
-    scope = "Bai 1 - Bai 5 (REST + SignalR + GraphQL + SQLite + gRPC)",
+    scope = "Bai 1 - Bai 6 (REST + SignalR + GraphQL + SQLite + gRPC + RabbitMQ)",
     status = "running",
     rest = "/auctions",
     graphql = "/graphql",
@@ -36,7 +38,13 @@ app.MapGet("/", () => Results.Ok(new
 app.MapGet("/health", async (AuctionStore store, CancellationToken ct) =>
 {
     var list = await store.GetAllAsync(null, null, ct);
-    return Results.Ok(new { status = "Healthy", auctions = list.Count, bidValidationGrpc = grpcAddress, timestamp = DateTimeOffset.UtcNow });
+    return Results.Ok(new
+    {
+        status = "Healthy",
+        auctions = list.Count,
+        bidValidationGrpc = grpcAddress,
+        timestamp = DateTimeOffset.UtcNow
+    });
 });
 
 // === BÀI 2: RESTful API ===
@@ -69,13 +77,14 @@ app.MapGet("/auctions/{id:int}", async (int id, AuctionStore store, Cancellation
         : Results.Ok(auction);
 });
 
-// === BÀI 5: Gửi giá mới -> gọi gRPC BidValidation.Service -> lưu SQLite -> đẩy SignalR ===
+// === BÀI 5 + 6: gRPC BidValidation -> SQLite -> RabbitMQ (Audit) + SignalR ===
 app.MapPost("/auctions/{id:int}/bids", async (
     int id,
     PlaceBidRequest req,
     HttpContext httpContext,
     AuctionStore store,
     GrpcBidValidator validator,
+    RabbitMqPublisher publisher,
     IHubContext<AuctionHub> hub,
     CancellationToken ct) =>
 {
@@ -88,13 +97,18 @@ app.MapPost("/auctions/{id:int}/bids", async (
         if (result.Error is not null)
             return Results.BadRequest(result.Error);
 
+        var ev = result.Event!;
+        var queued = await publisher.PublishBidAcceptedAsync(ev, ct);
+
         await hub.Clients.Group(AuctionHub.GroupName(id))
-            .SendAsync("BidAccepted", result.Notice!, ct);
+            .SendAsync("BidAccepted", ev, ct);
 
         return Results.Created($"/auctions/{id}/bids", new
         {
             bid = result.Bid,
-            auction = result.Auction
+            auction = result.Auction,
+            auditQueued = queued,
+            correlationId = ev.CorrelationId
         });
     }
     catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
@@ -125,20 +139,25 @@ app.MapGet("/auctions/{id:int}/bids", async (int id, AuctionStore store, Cancell
 
 app.MapPost("/auctions/{id:int}/close", async (
     int id,
+    HttpContext httpContext,
     AuctionStore store,
+    RabbitMqPublisher publisher,
     IHubContext<AuctionHub> hub,
     CancellationToken ct) =>
 {
-    var res = await store.CloseAsync(id, ct);
+    var corrId = httpContext.Items[CorrelationIdMiddleware.HeaderName]?.ToString();
+    var res = await store.CloseAsync(id, corrId, ct);
     if (!res.Found)
         return Results.NotFound(new ApiError("AUCTION_NOT_FOUND", $"Khong tim thay phien dau gia #{id}."));
     if (res.AlreadyClosed)
         return Results.Conflict(new ApiError("ALREADY_CLOSED", $"Phien #{id} da ket thuc truoc do."));
 
+    var ev = res.Event!;
+    var queued = await publisher.PublishAuctionEndedAsync(ev, ct);
     await hub.Clients.Group(AuctionHub.GroupName(id))
-        .SendAsync("AuctionEnded", res.Notice!, ct);
+        .SendAsync("AuctionEnded", ev, ct);
 
-    return Results.Ok(new { auction = res.Auction, endedEvent = res.Notice });
+    return Results.Ok(new { auction = res.Auction, endedEvent = ev, auditQueued = queued });
 });
 
 // === BÀI 4: GraphQL ===

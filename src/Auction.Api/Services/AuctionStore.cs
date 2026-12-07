@@ -1,25 +1,9 @@
 using Auction.Api.Models;
+using Auction.Contracts;
 using BidValidation.Grpc;
 using Microsoft.Data.Sqlite;
 
 namespace Auction.Api.Services;
-
-public sealed record BidAcceptedNotification(
-    int AuctionId,
-    string ProductName,
-    int BidId,
-    string Bidder,
-    long Amount,
-    long PreviousPrice,
-    DateTimeOffset PlacedAt);
-
-public sealed record AuctionEndedNotification(
-    int AuctionId,
-    string ProductName,
-    string? Winner,
-    long FinalPrice,
-    int TotalBids,
-    DateTimeOffset EndedAt);
 
 /// <summary>
 /// Kho dữ liệu phiên đấu giá bền vững bằng SQLite (HUONG-DAN-CHUNG.md).
@@ -247,7 +231,7 @@ public sealed class AuctionStore
         finally { _gate.Release(); }
     }
 
-    public async Task<(bool Found, BidDto? Bid, AuctionDto? Auction, BidAcceptedNotification? Notice, ApiError? Error)>
+    public async Task<(bool Found, BidDto? Bid, AuctionDto? Auction, BidAcceptedEvent? Event, ApiError? Error)>
         PlaceBidAsync(int auctionId, PlaceBidRequest req, GrpcBidValidator validator, string? correlationId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
@@ -306,16 +290,24 @@ public sealed class AuctionStore
 
             var bid = new BidDto(bidId, auctionId, bidder, req.Amount, now);
             var updated = GetByIdInternal(conn, auctionId, now)!;
-            var notice = new BidAcceptedNotification(
-                auctionId, updated.ProductName, bidId, bidder, req.Amount, prevPrice, now);
+            var ev = new BidAcceptedEvent(
+                EventId: $"BID-{auctionId}-{bidId}-{Guid.NewGuid():N}",
+                CorrelationId: correlationId ?? $"corr-{Guid.NewGuid():N}"[..17],
+                AuctionId: auctionId,
+                ProductName: updated.ProductName,
+                BidId: bidId,
+                Bidder: bidder,
+                Amount: req.Amount,
+                PreviousPrice: prevPrice,
+                PlacedAt: now);
 
-            return (true, bid, updated, notice, null);
+            return (true, bid, updated, ev, null);
         }
         finally { _gate.Release(); }
     }
 
-    public async Task<(bool Found, bool AlreadyClosed, AuctionDto? Auction, AuctionEndedNotification? Notice)>
-        CloseAsync(int auctionId, CancellationToken ct)
+    public async Task<(bool Found, bool AlreadyClosed, AuctionDto? Auction, AuctionEndedEvent? Event)>
+        CloseAsync(int auctionId, string? correlationId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
@@ -338,9 +330,62 @@ public sealed class AuctionStore
             upd.ExecuteNonQuery();
 
             var updated = GetByIdInternal(conn, auctionId, now)!;
-            var notice = new AuctionEndedNotification(
-                updated.Id, updated.ProductName, updated.HighestBidder, updated.CurrentPrice, updated.BidCount, now);
-            return (true, false, updated, notice);
+            var ev = new AuctionEndedEvent(
+                EventId: $"END-{updated.Id}-{Guid.NewGuid():N}",
+                CorrelationId: correlationId ?? $"corr-{Guid.NewGuid():N}"[..17],
+                AuctionId: updated.Id,
+                ProductName: updated.ProductName,
+                Winner: updated.HighestBidder,
+                FinalPrice: updated.CurrentPrice,
+                TotalBids: updated.BidCount,
+                EndedAt: now);
+            return (true, false, updated, ev);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<List<(AuctionDto Auction, AuctionEndedEvent Event)>> CloseExpiredAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var conn = OpenConnection();
+            var now = DateTimeOffset.UtcNow;
+            var expiredIds = new List<int>();
+
+            using (var sel = conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT Id, EndTime FROM Auctions WHERE IsClosed = 0;";
+                using var r = sel.ExecuteReader();
+                while (r.Read())
+                {
+                    if (now >= DateTimeOffset.Parse(r.GetString(1)))
+                        expiredIds.Add(r.GetInt32(0));
+                }
+            }
+
+            var closed = new List<(AuctionDto, AuctionEndedEvent)>();
+            foreach (var aid in expiredIds)
+            {
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE Auctions SET IsClosed = 1, ClosedAt = $at WHERE Id = $id;";
+                upd.Parameters.AddWithValue("$at", now.ToString("O"));
+                upd.Parameters.AddWithValue("$id", aid);
+                upd.ExecuteNonQuery();
+
+                var dto = GetByIdInternal(conn, aid, now)!;
+                var ev = new AuctionEndedEvent(
+                    EventId: $"END-{dto.Id}-{Guid.NewGuid():N}",
+                    CorrelationId: $"exp-{dto.Id}-{Guid.NewGuid():N}"[..17],
+                    AuctionId: dto.Id,
+                    ProductName: dto.ProductName,
+                    Winner: dto.HighestBidder,
+                    FinalPrice: dto.CurrentPrice,
+                    TotalBids: dto.BidCount,
+                    EndedAt: now);
+                closed.Add((dto, ev));
+            }
+            return closed;
         }
         finally { _gate.Release(); }
     }
