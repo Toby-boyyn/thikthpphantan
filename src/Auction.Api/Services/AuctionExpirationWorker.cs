@@ -4,8 +4,9 @@ using Microsoft.AspNetCore.SignalR;
 namespace Auction.Api.Services;
 
 /// <summary>
-/// Dịch vụ xử lý nền (BackgroundService - Bài 6) định kỳ quét các phiên hết giờ trong SQLite,
-/// chốt người thắng, phát sự kiện AuctionEnded qua RabbitMQ và SignalR.
+/// Dịch vụ xử lý nền (BackgroundService - Bài 6 & Bài 7) định kỳ quét các phiên hết giờ trong SQLite,
+/// chốt người thắng và phát sự kiện AuctionEnded qua RabbitMQ Pub/Sub.
+/// Nếu RabbitMQ tạm thời gián đoạn, fallback đẩy trực tiếp qua SignalR Hub.
 /// </summary>
 public sealed class AuctionExpirationWorker(
     AuctionStore store,
@@ -24,9 +25,14 @@ public sealed class AuctionExpirationWorker(
                 logger.LogInformation("[{CorrelationId}] Phien #{Id} ({Product}) het gio -> Winner={Winner}, Gia={Price:N0}",
                     ev.CorrelationId, auction.Id, auction.ProductName, ev.Winner ?? "(khong co)", ev.FinalPrice);
 
-                await publisher.PublishAuctionEndedAsync(ev, stoppingToken);
-                await hub.Clients.Group(AuctionHub.GroupName(auction.Id))
-                    .SendAsync("AuctionEnded", ev, stoppingToken);
+                var published = await publisher.PublishAuctionEndedAsync(ev, stoppingToken);
+                if (!published)
+                {
+                    logger.LogWarning("[{CorrelationId}] RabbitMQ tam dung -> Fallback phat SignalR AuctionEnded truc tiep cho phien #{Id}.",
+                        ev.CorrelationId, auction.Id);
+                    await hub.Clients.Group(AuctionHub.GroupName(auction.Id))
+                        .SendAsync("AuctionEnded", ev, stoppingToken);
+                }
             }
         }
     }

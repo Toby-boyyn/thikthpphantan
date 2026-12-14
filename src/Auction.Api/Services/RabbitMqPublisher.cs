@@ -6,15 +6,17 @@ using RabbitMQ.Client;
 namespace Auction.Api.Services;
 
 /// <summary>
-/// RabbitMQ Publisher dạng Singleton (Bài 6).
-/// Đọc cấu hình từ appsettings.json / biến môi trường (RabbitMQ__HostName, Port, UserName, Password).
-/// Nếu broker tạm dừng, API ghi log cảnh báo và vẫn phục vụ REST/SignalR thay vì sập tiến trình.
+/// RabbitMQ Publisher theo mô hình Pub/Sub với Topic Exchange (Bài 7).
+/// Publish sự kiện lên exchange 'auction.events' để phân phối đồng thời tới
+/// AuctionHubEventConsumer (SignalR) và Audit.Worker (SQLite Audit).
 /// </summary>
 public sealed class RabbitMqPublisher(IConfiguration config, ILogger<RabbitMqPublisher> logger) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _connLock = new(1, 1);
     private IConnection? _connection;
     private IChannel? _channel;
+
+    public bool IsConnected => _channel is { IsOpen: true };
 
     private async Task<IChannel?> EnsureChannelAsync(CancellationToken ct)
     {
@@ -43,34 +45,34 @@ public sealed class RabbitMqPublisher(IConfiguration config, ILogger<RabbitMqPub
             _connection = await factory.CreateConnectionAsync(ct);
             _channel = await _connection.CreateChannelAsync(cancellationToken: ct);
 
-            await _channel.QueueDeclareAsync(
-                queue: QueueNames.AuditQueue,
+            await _channel.ExchangeDeclareAsync(
+                exchange: ExchangeNames.AuctionEvents,
+                type: ExchangeType.Topic,
                 durable: true,
-                exclusive: false,
                 autoDelete: false,
                 arguments: null,
                 cancellationToken: ct);
 
-            logger.LogInformation("Da ket noi RabbitMQ tai {Host}:{Port} va khai bao queue '{Queue}'.",
-                host, port, QueueNames.AuditQueue);
+            logger.LogInformation("Da ket noi RabbitMQ tai {Host}:{Port} va khai bao topic exchange '{Exchange}'.",
+                host, port, ExchangeNames.AuctionEvents);
             return _channel;
         }
         catch (Exception ex)
         {
-            logger.LogWarning("Tam thoi khong ket noi duoc RabbitMQ ({Message}). Su kien chua duoc day vao queue.", ex.Message);
+            logger.LogWarning("Tam thoi khong ket noi duoc RabbitMQ ({Message}). Su kien chua duoc publish len exchange.", ex.Message);
             return null;
         }
         finally { _connLock.Release(); }
     }
 
     public Task<bool> PublishBidAcceptedAsync(BidAcceptedEvent ev, CancellationToken ct) =>
-        PublishAsync(EventTypes.BidAccepted, ev.EventId, ev.CorrelationId, ev, ct);
+        PublishAsync(EventTypes.BidAccepted, RoutingKeys.BidAccepted, ev.EventId, ev.CorrelationId, ev, ct);
 
     public Task<bool> PublishAuctionEndedAsync(AuctionEndedEvent ev, CancellationToken ct) =>
-        PublishAsync(EventTypes.AuctionEnded, ev.EventId, ev.CorrelationId, ev, ct);
+        PublishAsync(EventTypes.AuctionEnded, RoutingKeys.AuctionEnded, ev.EventId, ev.CorrelationId, ev, ct);
 
     private async Task<bool> PublishAsync<T>(
-        string eventType, string eventId, string correlationId, T payload, CancellationToken ct)
+        string eventType, string routingKey, string eventId, string correlationId, T payload, CancellationToken ct)
     {
         var ch = await EnsureChannelAsync(ct);
         if (ch is null) return false;
@@ -88,15 +90,15 @@ public sealed class RabbitMqPublisher(IConfiguration config, ILogger<RabbitMqPub
             };
 
             await ch.BasicPublishAsync(
-                exchange: string.Empty,
-                routingKey: QueueNames.AuditQueue,
+                exchange: ExchangeNames.AuctionEvents,
+                routingKey: routingKey,
                 mandatory: false,
                 basicProperties: props,
                 body: body,
                 cancellationToken: ct);
 
-            logger.LogInformation("[{CorrelationId}] Da publish {Type} ({EventId}) vao queue '{Queue}'.",
-                correlationId, eventType, eventId, QueueNames.AuditQueue);
+            logger.LogInformation("[{CorrelationId}] Da publish {Type} ({EventId}) len exchange '{Exchange}' voi routingKey '{RoutingKey}'.",
+                correlationId, eventType, eventId, ExchangeNames.AuctionEvents, routingKey);
             return true;
         }
         catch (Exception ex)

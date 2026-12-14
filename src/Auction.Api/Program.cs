@@ -18,15 +18,16 @@ builder.Services.AddSingleton(sp => new BidValidator.BidValidatorClient(sp.GetRe
 builder.Services.AddSingleton<GrpcBidValidator>();
 builder.Services.AddSignalR();
 builder.Services.AddHostedService<AuctionExpirationWorker>();
+builder.Services.AddHostedService<AuctionHubEventConsumer>();
 
 var app = builder.Build();
 app.UseMiddleware<CorrelationIdMiddleware>();
 
-// Health check & status (Bài 2 & HUONG-DAN-CHUNG)
+// Health check & status (Bài 2, 7 & HUONG-DAN-CHUNG)
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
-    scope = "Bai 1 - Bai 6 (REST + SignalR + GraphQL + SQLite + gRPC + RabbitMQ)",
+    scope = "Bai 1 - Bai 7 (REST + SignalR + GraphQL + SQLite + gRPC + RabbitMQ Pub/Sub + DLQ)",
     status = "running",
     rest = "/auctions",
     graphql = "/graphql",
@@ -35,7 +36,7 @@ app.MapGet("/", () => Results.Ok(new
     health = "/health"
 }));
 
-app.MapGet("/health", async (AuctionStore store, CancellationToken ct) =>
+app.MapGet("/health", async (AuctionStore store, RabbitMqPublisher publisher, CancellationToken ct) =>
 {
     var list = await store.GetAllAsync(null, null, ct);
     return Results.Ok(new
@@ -43,6 +44,7 @@ app.MapGet("/health", async (AuctionStore store, CancellationToken ct) =>
         status = "Healthy",
         auctions = list.Count,
         bidValidationGrpc = grpcAddress,
+        rabbitMqConnected = publisher.IsConnected,
         timestamp = DateTimeOffset.UtcNow
     });
 });
@@ -98,16 +100,22 @@ app.MapPost("/auctions/{id:int}/bids", async (
             return Results.BadRequest(result.Error);
 
         var ev = result.Event!;
-        var queued = await publisher.PublishBidAcceptedAsync(ev, ct);
+        var published = await publisher.PublishBidAcceptedAsync(ev, ct);
 
-        await hub.Clients.Group(AuctionHub.GroupName(id))
-            .SendAsync("BidAccepted", ev, ct);
+        // Khi RabbitMQ hoạt động, AuctionHubEventConsumer sẽ nhận sự kiện từ exchange 'auction.events' và đẩy SignalR.
+        // Nếu broker tạm dừng, fallback đẩy trực tiếp qua SignalR để client vẫn nhận được cập nhật realtime.
+        if (!published)
+        {
+            await hub.Clients.Group(AuctionHub.GroupName(id))
+                .SendAsync("BidAccepted", ev, ct);
+        }
 
         return Results.Created($"/auctions/{id}/bids", new
         {
             bid = result.Bid,
             auction = result.Auction,
-            auditQueued = queued,
+            eventPublished = published,
+            auditQueued = published,
             correlationId = ev.CorrelationId
         });
     }
@@ -153,11 +161,14 @@ app.MapPost("/auctions/{id:int}/close", async (
         return Results.Conflict(new ApiError("ALREADY_CLOSED", $"Phien #{id} da ket thuc truoc do."));
 
     var ev = res.Event!;
-    var queued = await publisher.PublishAuctionEndedAsync(ev, ct);
-    await hub.Clients.Group(AuctionHub.GroupName(id))
-        .SendAsync("AuctionEnded", ev, ct);
+    var published = await publisher.PublishAuctionEndedAsync(ev, ct);
+    if (!published)
+    {
+        await hub.Clients.Group(AuctionHub.GroupName(id))
+            .SendAsync("AuctionEnded", ev, ct);
+    }
 
-    return Results.Ok(new { auction = res.Auction, endedEvent = ev, auditQueued = queued });
+    return Results.Ok(new { auction = res.Auction, endedEvent = ev, eventPublished = published, auditQueued = published });
 });
 
 // === BÀI 4: GraphQL ===
