@@ -5,11 +5,14 @@ using Microsoft.Data.Sqlite;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
-// Audit.Worker (Bài 6 + HUONG-DAN-CHUNG.md):
+// Audit.Worker (Bài 6 + Bài 7 Pub/Sub + Retry & Dead-Letter Queue):
+// - Lắng nghe queue 'auction.audit.queue' bind vào Topic Exchange 'auction.events' (routingKey 'auction.#').
 // - Đọc cấu hình từ appsettings.json và biến môi trường (RabbitMQ__HostName, ConnectionStrings__AuditDb).
 // - Tự retry kết nối nếu RabbitMQ chưa sẵn sàng khi khởi động.
 // - Lưu bền vững vào SQLite (bảng AuditLogs, EventId PRIMARY KEY -> Idempotent Consumer).
-// - Xác nhận ACK/NACK thủ công (autoAck: false).
+// - Retry xử lý lỗi tạm thời (tối đa 3 lần); thông điệp lỗi định dạng hoặc vượt quá số lần thử -> NACK(requeue: false) sang DLQ 'auction.audit.dlq'.
+
+const int maxProcessRetries = 3;
 
 var cfg = LoadConfig();
 var hostName = Environment.GetEnvironmentVariable("RabbitMQ__HostName") ?? cfg.HostName;
@@ -64,13 +67,23 @@ connection.RecoverySucceededAsync += (_, _) =>
     return Task.CompletedTask;
 };
 
-await channel.QueueDeclareAsync(
-    queue: QueueNames.AuditQueue,
-    durable: true,
-    exclusive: false,
-    autoDelete: false,
-    arguments: null,
-    cancellationToken: cts.Token);
+// Khai báo Topic Exchange chính và Dead-Letter Exchange
+await channel.ExchangeDeclareAsync(ExchangeNames.AuctionEvents, ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: cts.Token);
+await channel.ExchangeDeclareAsync(ExchangeNames.DeadLetter, ExchangeType.Direct, durable: true, autoDelete: false, cancellationToken: cts.Token);
+
+// Khai báo Dead-Letter Queue cho Audit.Worker
+await channel.QueueDeclareAsync(QueueNames.AuditDeadLetterQueue, durable: true, exclusive: false, autoDelete: false, cancellationToken: cts.Token);
+await channel.QueueBindAsync(QueueNames.AuditDeadLetterQueue, ExchangeNames.DeadLetter, RoutingKeys.AuditDeadLetter, cancellationToken: cts.Token);
+
+// Khai báo Queue chính gắn DLX và bind vào Topic Exchange 'auction.events'
+var queueArgs = new Dictionary<string, object?>
+{
+    ["x-dead-letter-exchange"] = ExchangeNames.DeadLetter,
+    ["x-dead-letter-routing-key"] = RoutingKeys.AuditDeadLetter
+};
+await channel.QueueDeclareAsync(QueueNames.AuditQueue, durable: true, exclusive: false, autoDelete: false, arguments: queueArgs, cancellationToken: cts.Token);
+await channel.QueueBindAsync(QueueNames.AuditQueue, ExchangeNames.AuctionEvents, RoutingKeys.AllAuctionEvents, cancellationToken: cts.Token);
+await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 10, global: false, cancellationToken: cts.Token);
 
 var consumer = new AsyncEventingBasicConsumer(channel);
 
@@ -82,40 +95,28 @@ consumer.ReceivedAsync += async (_, eventArgs) =>
 
     try
     {
-        string eventId;
-        int auctionId;
-        string summary;
+        var (eventId, auctionId, summary) = ParseEvent(eventType, json);
 
-        if (eventType == EventTypes.BidAccepted)
+        var inserted = false;
+        for (var attempt = 1; attempt <= maxProcessRetries; attempt++)
         {
-            var ev = JsonSerializer.Deserialize<BidAcceptedEvent>(json)
-                     ?? throw new JsonException("BidAcceptedEvent null");
-            eventId = ev.EventId;
-            auctionId = ev.AuctionId;
-            summary = $"[BID] Phien #{ev.AuctionId} ({ev.ProductName}) | {ev.Bidder} tra {ev.Amount:N0} VND (truoc: {ev.PreviousPrice:N0})";
+            try
+            {
+                await dbLock.WaitAsync(cts.Token);
+                try
+                {
+                    inserted = InsertAuditRecordIdempotent(auditConnStr, eventId, corrId, eventType, auctionId, summary, json);
+                }
+                finally { dbLock.Release(); }
+                break;
+            }
+            catch (Exception ex) when (attempt < maxProcessRetries && !cts.IsCancellationRequested)
+            {
+                var delayMs = (int)(300 * Math.Pow(2, attempt - 1));
+                Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Loi tam thoi luu SQLite (lan {attempt}/{maxProcessRetries}): {ex.Message}. Thu lai sau {delayMs}ms...");
+                await Task.Delay(delayMs, cts.Token);
+            }
         }
-        else if (eventType == EventTypes.AuctionEnded)
-        {
-            var ev = JsonSerializer.Deserialize<AuctionEndedEvent>(json)
-                     ?? throw new JsonException("AuctionEndedEvent null");
-            eventId = ev.EventId;
-            auctionId = ev.AuctionId;
-            summary = $"[END] Phien #{ev.AuctionId} ({ev.ProductName}) KET THUC | Winner={ev.Winner ?? "(khong co)"} | Gia cuoi={ev.FinalPrice:N0} VND ({ev.TotalBids} luot)";
-        }
-        else
-        {
-            Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Su kien khong ho tro '{eventType}' -> NACK(requeue: false)");
-            await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
-            return;
-        }
-
-        bool inserted;
-        await dbLock.WaitAsync();
-        try
-        {
-            inserted = InsertAuditRecordIdempotent(auditConnStr, eventId, corrId, eventType, auctionId, summary, json);
-        }
-        finally { dbLock.Release(); }
 
         if (inserted)
             Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] {summary} -> Da luu SQLite & ACK (Tag={eventArgs.DeliveryTag})");
@@ -126,13 +127,18 @@ consumer.ReceivedAsync += async (_, eventArgs) =>
     }
     catch (JsonException ex)
     {
-        Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Loi JSON (Tag={eventArgs.DeliveryTag}): {ex.Message} -> NACK(requeue: false)");
+        Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Loi JSON (Tag={eventArgs.DeliveryTag}): {ex.Message} -> NACK sang DLQ '{QueueNames.AuditDeadLetterQueue}'");
+        await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
+    }
+    catch (NotSupportedException ex)
+    {
+        Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] {ex.Message} -> NACK sang DLQ '{QueueNames.AuditDeadLetterQueue}'");
         await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Loi tam thoi khi luu audit: {ex.Message} -> NACK(requeue: true)");
-        await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: true);
+        Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Loi luu audit sau {maxProcessRetries} lan thu: {ex.Message} -> NACK sang DLQ '{QueueNames.AuditDeadLetterQueue}'");
+        await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
     }
 };
 
@@ -142,15 +148,43 @@ await channel.BasicConsumeAsync(
     consumer: consumer,
     cancellationToken: cts.Token);
 
-Console.WriteLine($"Audit.Worker dang lang nghe queue '{QueueNames.AuditQueue}' tai {hostName}:{port}.");
-Console.WriteLine($"CSDL Audit SQLite: {auditConnStr}");
+Console.WriteLine($"Audit.Worker dang lang nghe queue '{QueueNames.AuditQueue}' (bind '{ExchangeNames.AuctionEvents}' / '{RoutingKeys.AllAuctionEvents}') tai {hostName}:{port}.");
+Console.WriteLine($"Dead-Letter Queue: '{QueueNames.AuditDeadLetterQueue}' | CSDL Audit SQLite: {auditConnStr}");
 Console.WriteLine("Nhan Ctrl+C de dung worker.");
 
 try { await Task.Delay(Timeout.InfiniteTimeSpan, cts.Token); }
 catch (OperationCanceledException) { Console.WriteLine("Audit.Worker dang dung..."); }
 
+static (string EventId, int AuctionId, string Summary) ParseEvent(string eventType, string json)
+{
+    if (eventType == EventTypes.BidAccepted)
+    {
+        var ev = JsonSerializer.Deserialize<BidAcceptedEvent>(json)
+                 ?? throw new JsonException("BidAcceptedEvent null");
+        return (ev.EventId, ev.AuctionId,
+            $"[BID] Phien #{ev.AuctionId} ({ev.ProductName}) | {ev.Bidder} tra {ev.Amount:N0} VND (truoc: {ev.PreviousPrice:N0})");
+    }
+
+    if (eventType == EventTypes.AuctionEnded)
+    {
+        var ev = JsonSerializer.Deserialize<AuctionEndedEvent>(json)
+                 ?? throw new JsonException("AuctionEndedEvent null");
+        return (ev.EventId, ev.AuctionId,
+            $"[END] Phien #{ev.AuctionId} ({ev.ProductName}) KET THUC | Winner={ev.Winner ?? "(khong co)"} | Gia cuoi={ev.FinalPrice:N0} VND ({ev.TotalBids} luot)");
+    }
+
+    throw new NotSupportedException($"Su kien khong ho tro '{eventType}'.");
+}
+
 static void InitializeAuditDb(string connStr)
 {
+    var csb = new SqliteConnectionStringBuilder(connStr);
+    if (!string.IsNullOrWhiteSpace(csb.DataSource) && csb.DataSource != ":memory:")
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(csb.DataSource));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+    }
+
     using var conn = new SqliteConnection(connStr);
     conn.Open();
     using var cmd = conn.CreateCommand();
