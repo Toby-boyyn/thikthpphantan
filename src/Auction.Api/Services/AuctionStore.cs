@@ -34,6 +34,13 @@ public sealed class AuctionStore
 
     private void InitializeDatabase()
     {
+        var csb = new SqliteConnectionStringBuilder(_connectionString);
+        if (!string.IsNullOrWhiteSpace(csb.DataSource) && csb.DataSource != ":memory:")
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(csb.DataSource));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        }
+
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """

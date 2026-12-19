@@ -27,7 +27,7 @@ app.UseMiddleware<CorrelationIdMiddleware>();
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Auction.Api",
-    scope = "Bai 1 - Bai 7 (REST + SignalR + GraphQL + SQLite + gRPC + RabbitMQ Pub/Sub + DLQ)",
+    scope = "Bai 1 - Bai 8 (REST + SignalR + GraphQL + SQLite + gRPC + RabbitMQ Pub/Sub + DLQ + Docker Compose)",
     status = "running",
     rest = "/auctions",
     graphql = "/graphql",
