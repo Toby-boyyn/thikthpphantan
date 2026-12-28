@@ -2,7 +2,8 @@
 
 > Học phần: **Phát triển ứng dụng phân tán** (.NET 10 / C#).
 > Tuân thủ [HUONG-DAN-CHUNG.md](../HUONG-DAN-CHUNG.md) và [10-he-thong-dau-gia-truc-tuyen.md](../10-he-thong-dau-gia-truc-tuyen.md).
-> **Tiến độ hiện tại:** Hoàn thiện đầy đủ **Bài 1 → Bài 8** (RESTful API + SQLite + SignalR + GraphQL + gRPC HTTP/2 + RabbitMQ Topic Pub/Sub + Retry & Dead-Letter Queue + Idempotent Audit Worker + BackgroundService + CorrelationId + Health Check + Docker & Docker Compose).
+> **Tiến độ hiện tại:** Hoàn thiện đầy đủ **Bài 1 → Bài 9** (RESTful API + SQLite + SignalR + GraphQL + gRPC HTTP/2 + Retry Exponential Backoff/Jitter + RabbitMQ Topic Pub/Sub + Retry & Dead-Letter Queue + Idempotent Audit Worker + Graceful Shutdown + CorrelationId + Health Check + Docker Compose + Phân tích Kiến trúc tổng thể & Định lý CAP).
+> Xem tài liệu phân tích kiến trúc tổng thể Bài 9 tại: [docs/BAI-9-KIEN-TRUC-TONG-THE.md](docs/BAI-9-KIEN-TRUC-TONG-THE.md).
 
 ---
 
@@ -49,6 +50,7 @@ Bidder.Client (REST HttpClient + GraphQL + SignalR HubConnection)
 | `Auction.Api` | `ConnectionStrings__AuctionDb` | `Data Source=auction.db` | `Data Source=/data/auction.db` |
 | `Auction.Api` | `Services__BidValidationUrl` | `http://localhost:5201` | `http://bid-validation:5201` |
 | `Auction.Api` | `Services__BidValidationTimeoutSeconds` | `3` | `3` |
+| `Auction.Api` | `Services__BidValidationMaxRetries` | `2` | `2` |
 | `Auction.Api` | `RabbitMQ__HostName`, `Port`, `UserName`, `Password` | `localhost`, `5672`, `guest`, `guest` | `rabbitmq`, `5672`, `guest`, `guest` |
 | `BidValidation.Service` | `ASPNETCORE_URLS` | `http://localhost:5201` | `http://+:5201` |
 | `Audit.Worker` | `ConnectionStrings__AuditDb` | `Data Source=audit.db` | `Data Source=/data/audit.db` |
