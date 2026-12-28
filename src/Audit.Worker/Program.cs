@@ -24,8 +24,15 @@ var auditConnStr = Environment.GetEnvironmentVariable("ConnectionStrings__AuditD
 var dbLock = new SemaphoreSlim(1, 1);
 InitializeAuditDb(auditConnStr);
 
+var processedCount = 0;
+var duplicateCount = 0;
+
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+{
+    if (!cts.IsCancellationRequested) cts.Cancel();
+};
 
 var factory = new ConnectionFactory
 {
@@ -119,9 +126,15 @@ consumer.ReceivedAsync += async (_, eventArgs) =>
         }
 
         if (inserted)
-            Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] {summary} -> Da luu SQLite & ACK (Tag={eventArgs.DeliveryTag})");
+        {
+            var total = Interlocked.Increment(ref processedCount);
+            Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] {summary} -> Da luu SQLite & ACK (Tag={eventArgs.DeliveryTag}, Total={total})");
+        }
         else
-            Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Bo qua su kien trung lap EventId={eventId} (idempotent) -> ACK");
+        {
+            var dups = Interlocked.Increment(ref duplicateCount);
+            Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] [{corrId}] Bo qua su kien trung lap EventId={eventId} (idempotent, Dups={dups}) -> ACK");
+        }
 
         await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
     }
@@ -153,7 +166,10 @@ Console.WriteLine($"Dead-Letter Queue: '{QueueNames.AuditDeadLetterQueue}' | CSD
 Console.WriteLine("Nhan Ctrl+C de dung worker.");
 
 try { await Task.Delay(Timeout.InfiniteTimeSpan, cts.Token); }
-catch (OperationCanceledException) { Console.WriteLine("Audit.Worker dang dung..."); }
+catch (OperationCanceledException)
+{
+    Console.WriteLine($"[{DateTimeOffset.Now:HH:mm:ss}] Audit.Worker dang dung an toan (Graceful Shutdown)... Da luu {processedCount} su kien, bo qua {duplicateCount} trung lap.");
+}
 
 static (string EventId, int AuctionId, string Summary) ParseEvent(string eventType, string json)
 {
