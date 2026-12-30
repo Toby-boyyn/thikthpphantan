@@ -1,5 +1,7 @@
 # Đề tài 10 — Hệ thống Đấu giá Trực tuyến (`AuctionSystem`)
-
+Họ tên : Nguyễn Văn Hoàng 
+Mã sinh viên: DTC245200249
+Lớp : CNTT K23A
 > Học phần: **Phát triển ứng dụng phân tán** (.NET 10 / C#).
 > Tuân thủ [HUONG-DAN-CHUNG.md](../HUONG-DAN-CHUNG.md) và [10-he-thong-dau-gia-truc-tuyen.md](../10-he-thong-dau-gia-truc-tuyen.md).
 > **Tiến độ hiện tại:** Hoàn thiện đầy đủ **Bài 1 → Bài 9** (RESTful API + SQLite + SignalR + GraphQL + gRPC HTTP/2 + Retry Exponential Backoff/Jitter + RabbitMQ Topic Pub/Sub + Retry & Dead-Letter Queue + Idempotent Audit Worker + Graceful Shutdown + CorrelationId + Health Check + Docker Compose + Phân tích Kiến trúc tổng thể & Định lý CAP).
